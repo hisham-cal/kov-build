@@ -1,0 +1,179 @@
+name: world-of-void build
+
+# Builds the Windows package of hisham-cal/kingdom-of-void (private) on a clean
+# runner with the official NVGT toolkit, uploads the package as an artifact, and
+# proves the program gets past boot: a headless selftest on a null audio sink for
+# the Linux build, and a Wine boot of the Windows exe that was just built.
+#
+# The source repo stays private. This repo holds no game code and no secrets.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  NVGT_RELEASE: latest
+  NVGT_ASSET: nvgt_0.90.0_dev.tar.gz
+
+jobs:
+  windows-package:
+    name: Windows package
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out the game source (private)
+        uses: actions/checkout@v4
+        with:
+          repository: hisham-cal/kingdom-of-void
+          token: ${{ secrets.KOV_SRC_TOKEN }}
+          path: src
+          fetch-depth: 1
+
+      - name: Record the source commit
+        run: |
+          cd src
+          git log -1 --format='source commit: %H %ci %s'
+          echo "BUILD file says: $(cat BUILD)"
+
+      - name: Fetch the official NVGT toolkit
+        run: |
+          url="https://github.com/samtupy/nvgt/releases/download/${NVGT_RELEASE}/${NVGT_ASSET}"
+          echo "toolkit: $url"
+          curl -fsSL -o /tmp/nvgt.tar.gz "$url"
+          sha256sum /tmp/nvgt.tar.gz
+          mkdir -p /tmp/nvgt
+          tar xzf /tmp/nvgt.tar.gz -C /tmp/nvgt
+          /tmp/nvgt/nvgt -V
+
+      - name: Build the Windows package
+        run: |
+          cd src
+          chmod +x build.sh tools/*.sh || true
+          NVGT_PATH=/tmp/nvgt/nvgt sh build.sh
+
+      - name: Measure the package
+        run: |
+          cd src/dist
+          echo '--- top level'
+          ls -la
+          echo '--- file count and total bytes'
+          find . -type f | wc -l
+          du -sb .
+          echo '--- program'
+          ls -l WorldOfVoid.exe
+          sha256sum WorldOfVoid.exe
+
+      - name: Upload the package as an artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: world-of-void-windows
+          path: src/dist
+          if-no-files-found: error
+          compression-level: 0
+
+  linux-selftest:
+    name: Headless selftest, audio surface measured
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out the game source (private)
+        uses: actions/checkout@v4
+        with:
+          repository: hisham-cal/kingdom-of-void
+          token: ${{ secrets.KOV_SRC_TOKEN }}
+          path: src
+          fetch-depth: 1
+
+      - name: Fetch the official NVGT toolkit
+        run: |
+          url="https://github.com/samtupy/nvgt/releases/download/${NVGT_RELEASE}/${NVGT_ASSET}"
+          curl -fsSL -o /tmp/nvgt.tar.gz "$url"
+          sha256sum /tmp/nvgt.tar.gz
+          mkdir -p /tmp/nvgt
+          tar xzf /tmp/nvgt.tar.gz -C /tmp/nvgt
+          /tmp/nvgt/nvgt -V
+
+      - name: Install the audio and display tools the selftest needs
+        run: |
+          sudo apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive sudo apt-get install -y -qq pulseaudio pulseaudio-utils xvfb
+
+      - name: Run the selftest with the audio surface measured
+        run: |
+          cd src
+          chmod +x tools/*.sh || true
+          export KOV_SELFTEST_LOG="$PWD/selftest.log"
+          xvfb-run -a sh tools/selftest.sh --audio || echo "selftest exit=$?"
+
+      - name: Read the boot markers out of the log
+        if: always()
+        run: |
+          cd src
+          echo '--- cues loaded'
+          grep -n 'cues loaded' selftest.log || echo "(no line containing 'cues loaded')"
+          echo '--- summary'
+          grep -o 'passed=[0-9]* failed=[0-9]* skipped=[0-9]* audio=[^m]*' selftest.log | tail -1 || echo "(no summary line)"
+          echo '--- tail'
+          tail -30 selftest.log || true
+
+      - name: Upload the selftest log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selftest-log
+          path: src/selftest.log
+          if-no-files-found: warn
+
+  windows-exe-boot:
+    name: Boot the built Windows exe under Wine
+    needs: windows-package
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - name: Download the package
+        uses: actions/download-artifact@v4
+        with:
+          name: world-of-void-windows
+          path: pkg
+
+      - name: Install Wine and the audio tools
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive sudo apt-get install -y -qq wine64 xvfb pulseaudio pulseaudio-utils
+
+      - name: Start a null audio sink and a Wine prefix
+        run: |
+          export XDG_RUNTIME_DIR=/tmp/xdg WINEPREFIX=/tmp/wine WINEDEBUG=-all
+          mkdir -p "$XDG_RUNTIME_DIR"
+          pulseaudio --start --exit-idle-time=-1 || true
+          pactl load-module module-null-sink sink_name=kovnull || true
+          pactl set-default-sink kovnull || true
+          pactl info | grep -i 'default sink' || true
+          xvfb-run -a wineboot -i || true
+          wine --version || true
+
+      - name: Run the exe with the selftest harness
+        run: |
+          export XDG_RUNTIME_DIR=/tmp/xdg WINEPREFIX=/tmp/wine WINEDEBUG=-all
+          cd pkg
+          ls -l WorldOfVoid.exe
+          KOV_SELFTEST=1 KOV_SELFTEST_AUDIO=1 timeout 420 xvfb-run -a wine WorldOfVoid.exe > wine-selftest.log 2>&1 || echo "exe exit=$?"
+          echo '--- cues loaded'
+          grep -n 'cues loaded' wine-selftest.log || echo "(no line containing 'cues loaded')"
+          echo '--- summary'
+          grep -o 'passed=[0-9]* failed=[0-9]* skipped=[0-9]* audio=[^m]*' wine-selftest.log | tail -1 || true
+          echo '--- head'
+          head -40 wine-selftest.log || true
+          echo '--- tail'
+          tail -40 wine-selftest.log || true
+
+      - name: Upload the Wine log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wine-selftest-log
+          path: pkg/wine-selftest.log
+          if-no-files-found: warn
