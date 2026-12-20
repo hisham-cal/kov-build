@@ -3,7 +3,8 @@ name: world-of-void build
 # Builds the Windows package of hisham-cal/kingdom-of-void (private) on a clean
 # runner with the official NVGT toolkit, uploads the package as an artifact, and
 # proves the program gets past boot: a headless selftest on a null audio sink for
-# the Linux build, and a Wine boot of the Windows exe that was just built.
+# the Linux build, a normal interactive boot of both builds, and a Wine boot of
+# the Windows exe that was just built.
 #
 # The source repo stays private. This repo holds no game code and no secrets.
 
@@ -59,8 +60,9 @@ jobs:
           cd src/dist
           echo '--- top level'
           ls -la
-          echo '--- file count and total bytes'
+          echo '--- file count'
           find . -type f | wc -l
+          echo '--- total bytes'
           du -sb .
           echo '--- program'
           ls -l WorldOfVoid.exe
@@ -75,7 +77,7 @@ jobs:
           compression-level: 0
 
   linux-selftest:
-    name: Headless selftest, audio surface measured
+    name: Headless selftest and a normal boot, audio surface measured
     runs-on: ubuntu-24.04
     steps:
       - name: Check out the game source (private)
@@ -95,7 +97,7 @@ jobs:
           tar xzf /tmp/nvgt.tar.gz -C /tmp/nvgt
           /tmp/nvgt/nvgt -V
 
-      - name: Install the audio and display tools the selftest needs
+      - name: Install the audio and display tools the run needs
         run: |
           sudo apt-get update -qq
           DEBIAN_FRONTEND=noninteractive sudo apt-get install -y -qq pulseaudio pulseaudio-utils xvfb
@@ -107,23 +109,60 @@ jobs:
           export KOV_SELFTEST_LOG="$PWD/selftest.log"
           xvfb-run -a sh tools/selftest.sh --audio || echo "selftest exit=$?"
 
-      - name: Read the boot markers out of the log
+      - name: Read the selftest markers
         if: always()
         run: |
           cd src
-          echo '--- cues loaded'
-          grep -n 'cues loaded' selftest.log || echo "(no line containing 'cues loaded')"
           echo '--- summary'
           grep -o 'passed=[0-9]* failed=[0-9]* skipped=[0-9]* audio=[^m]*' selftest.log | tail -1 || echo "(no summary line)"
-          echo '--- tail'
-          tail -30 selftest.log || true
+          echo '--- boot section'
+          head -c 1500 selftest.log || true
 
-      - name: Upload the selftest log
+      - name: Boot the game normally and read its own boot log
+        if: always()
+        run: |
+          cd src
+          export XDG_RUNTIME_DIR=/tmp/xdg
+          mkdir -p "$XDG_RUNTIME_DIR"
+          pulseaudio --start --exit-idle-time=-1 >/dev/null 2>&1 || true
+          pactl load-module module-null-sink sink_name=kovnull >/dev/null 2>&1 || true
+          pactl set-default-sink kovnull >/dev/null 2>&1 || true
+          pactl info 2>/dev/null | grep -i 'default sink' || echo "(no default sink)"
+          /tmp/nvgt/nvgt -c -p linux game.nvgt | tail -1
+          rm -rf /tmp/boot && mkdir -p /tmp/boot
+          tar xzf game.tar.gz -C /tmp/boot
+          ln -sf "$PWD/data" /tmp/boot/data
+          ln -sf "$PWD/sounds" /tmp/boot/sounds
+          ln -sf "$PWD/voice" /tmp/boot/voice
+          rm -rf "$HOME/.config/KingdomOfVoid"
+          cd /tmp/boot
+          set +e
+          timeout 30 xvfb-run -a ./game > boot.out 2>&1
+          code=$?
+          set -e
+          echo "boot exit code: $code   (124 means it was still running when the 30s timer stopped it)"
+          echo '--- stdout'
+          cat boot.out || true
+          LOG=$(find "$HOME" /tmp -name kov.log 2>/dev/null | head -1)
+          echo "engine log: $LOG"
+          if [ -n "$LOG" ]; then
+            echo '--- cues loaded'
+            grep -n 'cues loaded' "$LOG" || echo "(no cues loaded line)"
+            echo '--- last 25 lines of the engine log'
+            tail -25 "$LOG"
+          fi
+          cp /tmp/boot/boot.out "$GITHUB_WORKSPACE/src/boot.out" 2>/dev/null || true
+          if [ -n "$LOG" ]; then cp "$LOG" "$GITHUB_WORKSPACE/src/kov-boot.log"; fi
+
+      - name: Upload the logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: selftest-log
-          path: src/selftest.log
+          name: linux-logs
+          path: |
+            src/selftest.log
+            src/kov-boot.log
+            src/boot.out
           if-no-files-found: warn
 
   windows-exe-boot:
@@ -140,7 +179,6 @@ jobs:
 
       - name: Install Wine and the audio tools
         run: |
-          sudo dpkg --add-architecture i386
           sudo apt-get update -qq
           DEBIAN_FRONTEND=noninteractive sudo apt-get install -y -qq wine64 xvfb pulseaudio pulseaudio-utils
 
@@ -148,32 +186,57 @@ jobs:
         run: |
           export XDG_RUNTIME_DIR=/tmp/xdg WINEPREFIX=/tmp/wine WINEDEBUG=-all
           mkdir -p "$XDG_RUNTIME_DIR"
-          pulseaudio --start --exit-idle-time=-1 || true
-          pactl load-module module-null-sink sink_name=kovnull || true
-          pactl set-default-sink kovnull || true
-          pactl info | grep -i 'default sink' || true
-          xvfb-run -a wineboot -i || true
+          pulseaudio --start --exit-idle-time=-1 >/dev/null 2>&1 || true
+          pactl load-module module-null-sink sink_name=kovnull >/dev/null 2>&1 || true
+          pactl set-default-sink kovnull >/dev/null 2>&1 || true
+          pactl info 2>/dev/null | grep -i 'default sink' || true
+          xvfb-run -a wineboot -i >/dev/null 2>&1 || true
           wine --version || true
+
+      - name: Run the exe normally and read its own boot log
+        run: |
+          export XDG_RUNTIME_DIR=/tmp/xdg WINEPREFIX=/tmp/wine WINEDEBUG=-all
+          cd pkg
+          ls -l WorldOfVoid.exe
+          set +e
+          timeout 60 xvfb-run -a wine WorldOfVoid.exe > wine-boot.out 2>&1
+          code=$?
+          set -e
+          echo "boot exit code: $code   (124 means it was still running when the 60s timer stopped it)"
+          echo '--- stdout'
+          cat wine-boot.out || true
+          LOG=$(find /tmp/wine -name kov.log 2>/dev/null | head -1)
+          echo "engine log: $LOG"
+          if [ -n "$LOG" ]; then
+            echo '--- cues loaded'
+            grep -n 'cues loaded' "$LOG" || echo "(no cues loaded line)"
+            echo '--- last 25 lines of the engine log'
+            tail -25 "$LOG"
+            cp "$LOG" kov-boot.log
+          fi
 
       - name: Run the exe with the selftest harness
         run: |
           export XDG_RUNTIME_DIR=/tmp/xdg WINEPREFIX=/tmp/wine WINEDEBUG=-all
           cd pkg
-          ls -l WorldOfVoid.exe
-          KOV_SELFTEST=1 KOV_SELFTEST_AUDIO=1 timeout 420 xvfb-run -a wine WorldOfVoid.exe > wine-selftest.log 2>&1 || echo "exe exit=$?"
-          echo '--- cues loaded'
-          grep -n 'cues loaded' wine-selftest.log || echo "(no line containing 'cues loaded')"
+          set +e
+          KOV_SELFTEST=1 KOV_SELFTEST_AUDIO=1 timeout 420 xvfb-run -a wine WorldOfVoid.exe > wine-selftest.log 2>&1
+          echo "selftest exit=$?"
+          set -e
           echo '--- summary'
-          grep -o 'passed=[0-9]* failed=[0-9]* skipped=[0-9]* audio=[^m]*' wine-selftest.log | tail -1 || true
+          grep -o 'passed=[0-9]* failed=[0-9]* skipped=[0-9]* audio=[^m]*' wine-selftest.log | tail -1 || echo "(no summary line)"
           echo '--- head'
-          head -40 wine-selftest.log || true
+          head -30 wine-selftest.log || true
           echo '--- tail'
-          tail -40 wine-selftest.log || true
+          tail -30 wine-selftest.log || true
 
-      - name: Upload the Wine log
+      - name: Upload the Wine logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: wine-selftest-log
-          path: pkg/wine-selftest.log
+          name: wine-logs
+          path: |
+            pkg/wine-boot.out
+            pkg/kov-boot.log
+            pkg/wine-selftest.log
           if-no-files-found: warn
