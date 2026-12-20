@@ -106,6 +106,10 @@ jobs:
             grep -n 'cues loaded' "$LOG" || echo "(no cues loaded line)"
             echo "--- boot sequence"
             head -14 "$LOG" | cut -c1-160
+            echo "--- boot complete"
+            grep -n -m1 'boot complete' "$LOG" || echo "(no boot complete line)"
+            echo "state=menu lines: $(grep -c 'state=menu' "$LOG" || true)"
+            echo "states seen: $(grep -o 'state=[a-z]*' "$LOG" | sort -u | tr '\n' ' ')"
             echo "--- last 8 lines"
             tail -8 "$LOG" | cut -c1-160
           else
@@ -203,6 +207,10 @@ jobs:
             grep -n 'cues loaded' "$LOG" || echo "(no cues loaded line)"
             echo "--- boot sequence"
             head -14 "$LOG" | cut -c1-160
+            echo "--- boot complete"
+            grep -n -m1 'boot complete' "$LOG" || echo "(no boot complete line)"
+            echo "state=menu lines: $(grep -c 'state=menu' "$LOG" || true)"
+            echo "states seen: $(grep -o 'state=[a-z]*' "$LOG" | sort -u | tr '\n' ' ')"
             echo "--- last 8 lines"
             tail -8 "$LOG" | cut -c1-160
           else
