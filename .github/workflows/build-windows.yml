@@ -184,18 +184,19 @@ jobs:
 
       - name: Start a null audio sink and a Wine prefix
         run: |
-          export XDG_RUNTIME_DIR=/tmp/xdg WINEPREFIX=/tmp/wine WINEDEBUG=-all
+          export XDG_RUNTIME_DIR=/tmp/xdg WINEPREFIX="$HOME/wine-kov" WINEDEBUG=-all
           mkdir -p "$XDG_RUNTIME_DIR"
           pulseaudio --start --exit-idle-time=-1 >/dev/null 2>&1 || true
           pactl load-module module-null-sink sink_name=kovnull >/dev/null 2>&1 || true
           pactl set-default-sink kovnull >/dev/null 2>&1 || true
           pactl info 2>/dev/null | grep -i 'default sink' || true
+          mkdir -p "$WINEPREFIX"
           xvfb-run -a wineboot -i >/dev/null 2>&1 || true
           wine --version || true
 
       - name: Run the exe normally and read its own boot log
         run: |
-          export XDG_RUNTIME_DIR=/tmp/xdg WINEPREFIX=/tmp/wine WINEDEBUG=-all
+          export XDG_RUNTIME_DIR=/tmp/xdg WINEPREFIX="$HOME/wine-kov" WINEDEBUG=-all
           cd pkg
           ls -l WorldOfVoid.exe
           set +e
@@ -205,7 +206,7 @@ jobs:
           echo "boot exit code: $code   (124 means it was still running when the 60s timer stopped it)"
           echo '--- stdout'
           cat wine-boot.out || true
-          LOG=$(find /tmp/wine -name kov.log 2>/dev/null | head -1)
+          LOG=$(find "$HOME/wine-kov" -name kov.log 2>/dev/null | head -1)
           echo "engine log: $LOG"
           if [ -n "$LOG" ]; then
             echo '--- cues loaded'
@@ -217,7 +218,7 @@ jobs:
 
       - name: Run the exe with the selftest harness
         run: |
-          export XDG_RUNTIME_DIR=/tmp/xdg WINEPREFIX=/tmp/wine WINEDEBUG=-all
+          export XDG_RUNTIME_DIR=/tmp/xdg WINEPREFIX="$HOME/wine-kov" WINEDEBUG=-all
           cd pkg
           set +e
           KOV_SELFTEST=1 KOV_SELFTEST_AUDIO=1 timeout 420 xvfb-run -a wine WorldOfVoid.exe > wine-selftest.log 2>&1
